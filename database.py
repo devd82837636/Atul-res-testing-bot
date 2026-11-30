@@ -37,13 +37,12 @@ async def check_and_update_limit(user_id, amount):
     user_id = int(user_id)
     user = await get_user(user_id)
     if user.get("premium"):
-        return True, 0 # Unlimited
+        return True, 0 
         
     current_time = int(time.time())
     last_reset = user.get("last_reset", 0)
     daily_usage = user.get("daily_usage", 0)
     
-    # Reset limit after 24 hours
     if current_time - last_reset > 86400:
         daily_usage = 0
         await users_col.update_one({"user_id": user_id}, {"$set": {"daily_usage": 0, "last_reset": current_time}})
