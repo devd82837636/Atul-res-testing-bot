@@ -26,10 +26,16 @@ userbot = Client(
 active_tasks = {}
 
 def parse_link(link: str):
-    # Strict Regex for Private Link (c/...)
+    # FIXED: Strict Regex for Private Link (c/...) handling -100 double bug
     private_match = re.match(r"https?://t\.me/c/(\d+)/(\d+)(?:-(\d+))?", link)
     if private_match:
-        chat = int(f"-100{private_match.group(1)}")
+        chat_str = private_match.group(1)
+        # Check if it already starts with 100 to avoid double -100
+        if chat_str.startswith("100"):
+            chat = int(f"-{chat_str}")
+        else:
+            chat = int(f"-100{chat_str}")
+            
         start = int(private_match.group(2))
         end = int(private_match.group(3)) if private_match.group(3) else start
         return chat, start, end
@@ -118,13 +124,14 @@ async def process_media(client, message, chat_id, msg_id, target_chat):
             wait_time = e.value
             print(f"FloodWait encountered! Waiting for {wait_time} seconds. Retry {attempt+1}/{max_retries}")
             await asyncio.sleep(wait_time)
-            continue # Retry the same msg_id
+            continue # RETRY SAME MESSAGE
             
         except (ChatForbidden, ChannelPrivate, ChannelInvalid):
+            # CHANNEL_INVALID handled explicitly here
             return False
             
         except Exception as e:
-            print(f"Error: {e}")
+            print(f"Error in processing media: {e}")
             return False
             
     return False # Failed after max retries
@@ -165,7 +172,7 @@ async def set_chat(client, message):
     target = message.command[1]
     
     try:
-        # Validate chat before saving
+        # VALIDATION: Check if chat exists before saving
         chat_obj = await userbot.get_chat(target)
         await set_setting(message.from_user.id, "target_chat", chat_obj.id)
         await message.reply(f"✅ Target chat set to: **{chat_obj.title}** (`{chat_obj.id}`)")
@@ -263,7 +270,7 @@ async def link_handler(client, message):
     if not chat:
         return await message.reply("❌ Invalid link format. Please check the link and try again.")
     
-    # PRO FIX: Validate chat existence before starting loop (Saves time for invalid channels)
+    # VALIDATION: Check channel access before starting loop
     status_msg = await message.reply("🔍 **Checking channel access...**")
     try:
         await userbot.get_chat(chat)
