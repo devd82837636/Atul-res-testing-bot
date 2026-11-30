@@ -1,0 +1,251 @@
+import os
+import asyncio
+import time
+import re
+from pyrogram import Client, filters
+from pyrogram.errors import FloodWait, ChatForbidden, ChannelPrivate
+from config import Config
+from database import *
+
+# Initialize Bot and Userbot
+app = Client("saver_bot", api_id=Config.API_ID, api_hash=Config.API_HASH, bot_token=Config.BOT_TOKEN)
+userbot = Client("saver_userbot", api_id=Config.API_ID, api_hash=Config.API_HASH, session_string=Config.SESSION_STRING)
+
+# Dictionary to track running processes
+active_tasks = {}
+
+def parse_link(link: str):
+    # Supports: https://t.me/Channel/100 or https://t.me/c/123456789/100-150
+    match = re.match(r"https?://t\.me/(?:c/)?([^/]+)/(\d+)(?:-(\d+))?", link)
+    if match:
+        chat = match.group(1)
+        if chat.isdigit():
+            chat = int(f"-100{chat}")
+        start = int(match.group(2))
+        end = int(match.group(3)) if match.group(3) else start
+        return chat, start, end
+    return None, None, None
+
+async def modify_caption(user_id, original_caption):
+    caption = original_caption or ""
+    
+    # Replace logic
+    replace_rules = await get_setting(user_id, "replace")
+    if replace_rules:
+        for old, new in replace_rules.items():
+            caption = caption.replace(old, new)
+            
+    # Delete logic
+    delete_rules = await get_setting(user_id, "delete")
+    if delete_rules:
+        for word in delete_rules:
+            caption = caption.replace(word, "")
+            
+    # Footer logic
+    footer = await get_setting(user_id, "footer")
+    if footer:
+        caption += f"\n\n{footer}"
+    return caption
+
+async def process_media(client, message, chat_id, msg_id, target_chat):
+    try:
+        msg = await userbot.get_messages(chat_id, msg_id)
+        if not msg or msg.empty or msg.service:
+            return False
+
+        caption_above = await get_setting(message.from_user.id, "caption_above")
+        caption = await modify_caption(message.from_user.id, msg.caption)
+
+        if msg.media_group_id:
+            # Handle Albums
+            media_group = await userbot.get_media_group(chat_id, msg_id)
+            if media_group[0].id != msg.id:
+                return False # Skip duplicates in group
+            
+            # Copy to Log Channel (Cache)
+            log_msgs = await userbot.copy_media_group(Config.LOG_CHANNEL, chat_id, msg.id)
+            
+            # Send to User from Log Channel
+            if caption_above and caption:
+                await client.send_message(target_chat, caption)
+            await client.copy_media_group(target_chat, Config.LOG_CHANNEL, log_msgs[0].id)
+            return True
+
+        else:
+            # Handle Single Media
+            log_msg = await userbot.copy_message(Config.LOG_CHANNEL, chat_id, msg_id)
+            
+            if caption_above and caption:
+                await client.send_message(target_chat, caption)
+                caption = "" # Empty caption if already sent above
+                
+            await client.copy_message(
+                chat_id=target_chat,
+                from_chat_id=Config.LOG_CHANNEL,
+                message_id=log_msg.id,
+                caption=caption
+            )
+            return True
+
+    except FloodWait as e:
+        await asyncio.sleep(e.value)
+        return False
+    except (ChatForbidden, ChannelPrivate):
+        return False
+    except Exception as e:
+        print(f"Error: {e}")
+        return False
+
+# --- Commands ---
+@app.on_message(filters.command("start"))
+async def start(client, message):
+    await add_user(message.from_user.id)
+    text = f"👋 **HI {message.from_user.first_name}**\n\n"
+    text += "**I CAN SAVE PUBLIC RESTRICTED CHANNEL CONTENT**\n\n"
+    text += "**Send link like:**\n`https://t.me/ChannelName/101-120`\n\n"
+    text += "• **Max 5000 posts**"
+    await message.reply(text)
+
+@app.on_message(filters.command("premium"))
+async def premium(client, message):
+    user = await get_user(message.from_user.id)
+    if user and user.get("premium"):
+        expiry = user["premium_expiry"]
+        remaining = int((expiry - time.time()) / 86400)
+        await message.reply(f"🚀 **Premium Active**\n⏳ **Remaining: {remaining} days**")
+    else:
+        await message.reply("❌ **Aapke paas active premium nahi hai.**\nContact owner to buy.")
+
+@app.on_message(filters.command("stop"))
+async def stop(client, message):
+    user_id = message.from_user.id
+    if user_id in active_tasks:
+        active_tasks[user_id] = True # Set stop flag
+        await message.reply("⏹️ **Stopping the process...**")
+    else:
+        await message.reply("❌ **Koi process nahi chal raha hai.**")
+
+@app.on_message(filters.command("set_chat") & filters.private)
+async def set_chat(client, message):
+    if len(message.command) < 2:
+        return await message.reply("Usage: `/set_chat @username` ya `/set_chat -100123456`")
+    target = message.command[1]
+    await set_setting(message.from_user.id, "target_chat", target)
+    await message.reply(f"✅ Target chat set to: `{target}`")
+
+@app.on_message(filters.command("remove_chat"))
+async def remove_chat(client, message):
+    await remove_setting(message.from_user.id, "target_chat")
+    await message.reply("✅ Target chat removed. Ab files aapke DM mein aayengi.")
+
+@app.on_message(filters.command("caption_above"))
+async def caption_above(client, message):
+    current = await get_setting(message.from_user.id, "caption_above")
+    if current:
+        await remove_setting(message.from_user.id, "caption_above")
+        await message.reply("✅ Caption-above disabled. Captions will be sent with media.")
+    else:
+        await set_setting(message.from_user.id, "caption_above", True)
+        await message.reply("✅ Caption-above enabled. Captions will be sent before media.")
+
+@app.on_message(filters.command("set_replace"))
+async def set_replace(client, message):
+    if len(message.command) < 3:
+        return await message.reply("Usage: `/set_replace old_text new_text`")
+    old, new = message.command[1], message.command[2]
+    rules = await get_setting(message.from_user.id, "replace") or {}
+    rules[old] = new
+    await set_setting(message.from_user.id, "replace", rules)
+    await message.reply(f"✅ Replace rule added: `{old}` -> `{new}`")
+
+@app.on_message(filters.command("remove_replace"))
+async def remove_replace(client, message):
+    await remove_setting(message.from_user.id, "replace")
+    await message.reply("✅ Saare replace rules hata diye gaye.")
+
+@app.on_message(filters.command("set_delete"))
+async def set_delete(client, message):
+    if len(message.command) < 2:
+        return await message.reply("Usage: `/set_delete text_to_remove`")
+    word = message.command[1]
+    rules = await get_setting(message.from_user.id, "delete") or []
+    rules.append(word)
+    await set_setting(message.from_user.id, "delete", rules)
+    await message.reply(f"✅ Delete rule added: `{word}`")
+
+@app.on_message(filters.command("remove_delete"))
+async def remove_delete(client, message):
+    await remove_setting(message.from_user.id, "delete")
+    await message.reply("✅ Saare delete rules hata diye gaye.")
+
+@app.on_message(filters.command("set_footer"))
+async def set_footer(client, message):
+    if len(message.command) < 2:
+        return await message.reply("Usage: `/set_footer your text`")
+    footer = " ".join(message.command[1:])
+    await set_setting(message.from_user.id, "footer", footer)
+    await message.reply(f"✅ Footer set: `{footer}`")
+
+@app.on_message(filters.command("remove_footer"))
+async def remove_footer(client, message):
+    await remove_setting(message.from_user.id, "footer")
+    await message.reply("✅ Footer remove ho gaya.")
+
+@app.on_message(filters.command("reset_limit"))
+async def reset_limit(client, message):
+    await message.reply("🔄 Daily limit reset ho gayi.")
+
+@app.on_message(filters.command("add_premium") & filters.user(Config.OWNER_ID))
+async def add_premium(client, message):
+    try:
+        args = message.text.split()
+        if len(args) < 3:
+            return await message.reply("Usage: `/add_premium user_id days`")
+        user_id = int(args[1])
+        days = int(args[2])
+        await set_premium(user_id, days)
+        await message.reply(f"✅ User `{user_id}` ko `{days}` din ka premium diya gaya.")
+        await client.send_message(user_id, f"🎁 **Congratulations!** Aapko `{days}` din ka premium mil gaya hai.")
+    except Exception as e:
+        await message.reply(f"Error: {e}")
+
+# --- Main Link Handler ---
+@app.on_message(filters.text & filters.private & filters.regex(r"https?://t\.me/"))
+async def link_handler(client, message):
+    if message.text.startswith("/"): return
+    user_id = message.from_user.id
+    link = message.text.strip()
+    chat, start, end = parse_link(link)
+    
+    if not chat:
+        return await message.reply("❌ Invalid link format.")
+    
+    target_chat = await get_setting(user_id, "target_chat") or user_id
+    status_msg = await message.reply(f"⏳ **Processing:** `{chat}` from `{start}` to `{end}`\n\n*Use `/stop` to halt.*")
+    
+    active_tasks[user_id] = False
+    count = 0
+    total = end - start + 1
+
+    for msg_id in range(start, end + 1):
+        if active_tasks.get(user_id) == True:
+            await status_msg.edit(f"⏹️ **Stopped by user.**\nSaved `{count}` files.")
+            del active_tasks[user_id]
+            return
+
+        success = await process_media(client, message, chat, msg_id, target_chat)
+        if success: 
+            count += 1
+            if count % 10 == 0:
+                await status_msg.edit(f"⏳ **Processing:** `{count}/{total}` files saved...")
+        
+        await asyncio.sleep(1.5)
+    
+    if user_id in active_tasks:
+        del active_tasks[user_id]
+    await status_msg.edit(f"✅ **Done!** `{count}` files successfully saved to `{target_chat}`.")
+
+if __name__ == "__main__":
+    print("Starting Bot...")
+    userbot.start()
+    app.run()
