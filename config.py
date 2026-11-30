@@ -11,3 +11,4 @@ class Config:
     MONGO_URI = os.getenv("MONGO_URI", "")
     OWNER_ID = int(os.getenv("OWNER_ID", 0))
     LOG_CHANNEL = int(os.getenv("LOG_CHANNEL", 0))
+    FREE_DAILY_LIMIT = 50
