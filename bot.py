@@ -4,50 +4,34 @@ import time
 import re
 from pyrogram import Client, filters
 from pyrogram.errors import FloodWait, ChatForbidden, ChannelPrivate, ChatForwardsRestricted, ChannelInvalid
+from pyrogram.types import InputMediaPhoto, InputMediaVideo, InputMediaDocument, InputMediaAudio
 from config import Config
 from database import *
 
-# Initialize Clients
-app = Client(
-    "saver_bot", 
-    api_id=Config.API_ID, 
-    api_hash=Config.API_HASH, 
-    bot_token=Config.BOT_TOKEN,
-    flood_sleep_threshold=60
-)
-userbot = Client(
-    "saver_userbot", 
-    api_id=Config.API_ID, 
-    api_hash=Config.API_HASH, 
-    session_string=Config.SESSION_STRING,
-    flood_sleep_threshold=60
-)
+app = Client("saver_bot", api_id=Config.API_ID, api_hash=Config.API_HASH, bot_token=Config.BOT_TOKEN)
+userbot = Client("saver_userbot", api_id=Config.API_ID, api_hash=Config.API_HASH, session_string=Config.SESSION_STRING)
 
 active_tasks = {}
 
 def parse_link(link: str):
-    # FIXED: Strict Regex for Private Link (c/...) handling -100 double bug
     private_match = re.match(r"https?://t\.me/c/(\d+)/(\d+)(?:-(\d+))?", link)
     if private_match:
         chat_str = private_match.group(1)
-        # Check if it already starts with 100 to avoid double -100
+        # Fix -100 double bug
         if chat_str.startswith("100"):
             chat = int(f"-{chat_str}")
         else:
             chat = int(f"-100{chat_str}")
-            
         start = int(private_match.group(2))
         end = int(private_match.group(3)) if private_match.group(3) else start
         return chat, start, end
         
-    # Strict Regex for Public Link
     public_match = re.match(r"https?://t\.me/([a-zA-Z0-9_]+)/(\d+)(?:-(\d+))?", link)
     if public_match:
         chat = public_match.group(1)
         start = int(public_match.group(2))
         end = int(public_match.group(3)) if public_match.group(3) else start
         return chat, start, end
-        
     return None, None, None
 
 async def modify_caption(user_id, original_caption):
@@ -55,11 +39,9 @@ async def modify_caption(user_id, original_caption):
     replace_rules = await get_setting(user_id, "replace") or {}
     for old, new in replace_rules.items():
         caption = caption.replace(old, new)
-        
     delete_rules = await get_setting(user_id, "delete") or []
     for word in delete_rules:
         caption = caption.replace(word, "")
-        
     footer = await get_setting(user_id, "footer")
     if footer:
         caption += f"\n\n{footer}"
@@ -67,81 +49,99 @@ async def modify_caption(user_id, original_caption):
 
 async def process_media(client, message, chat_id, msg_id, target_chat):
     max_retries = 3
-    for attempt in range(max_retries):
+    attempt = 0
+    while attempt < max_retries:
         try:
             msg = await userbot.get_messages(chat_id, msg_id)
             if not msg or msg.empty or msg.service:
                 return False
 
             caption_above = await get_setting(message.from_user.id, "caption_above")
-            caption = await modify_caption(message.from_user.id, msg.caption)
+            custom_caption = await modify_caption(message.from_user.id, msg.caption)
 
+            # Handle Restricted Content first to avoid duplication
             try:
-                if msg.media_group_id:
-                    media_group = await userbot.get_media_group(chat_id, msg_id)
-                    if media_group[0].id != msg.id:
-                        return False  # Skip duplicates in group
-                    
-                    log_msgs = await userbot.copy_media_group(Config.LOG_CHANNEL, chat_id, msg.id)
-                    if log_msgs and len(log_msgs) > 0:
-                        if caption_above and caption:
-                            await client.send_message(target_chat, caption)
-                        await client.copy_media_group(target_chat, Config.LOG_CHANNEL, log_msgs[0].id)
-                    return True
-                else:
+                # SINGLE MEDIA
+                if not msg.media_group_id:
                     log_msg = await userbot.copy_message(Config.LOG_CHANNEL, chat_id, msg_id)
-                    if caption_above and caption:
-                        await client.send_message(target_chat, caption)
-                        caption = "" 
+                    if caption_above and custom_caption:
+                        await client.send_message(target_chat, custom_caption)
+                        custom_caption = ""
                     await client.copy_message(
-                        chat_id=target_chat,
-                        from_chat_id=Config.LOG_CHANNEL,
-                        message_id=log_msg.id,
-                        caption=caption
+                        chat_id=target_chat, from_chat_id=Config.LOG_CHANNEL,
+                        message_id=log_msg.id, caption=custom_caption
                     )
                     return True
 
-            except ChatForwardsRestricted:
-                # Fallback for restricted content
-                file_path = await userbot.download_media(msg)
-                if msg.media_group_id:
-                    return False 
+                # ALBUM (MEDIA GROUP)
                 else:
-                    if msg.video:
-                        await client.send_video(target_chat, file_path, caption=caption)
-                    elif msg.photo:
-                        await client.send_photo(target_chat, file_path, caption=caption)
-                    elif msg.document:
-                        await client.send_document(target_chat, file_path, caption=caption)
-                    elif msg.audio:
-                        await client.send_audio(target_chat, file_path, caption=caption)
+                    media_group = await userbot.get_media_group(chat_id, msg_id)
+                    if media_group[0].id != msg.id:
+                        return False # Skip if not the first message of the album
                     
-                    if os.path.exists(file_path):
-                        os.remove(file_path)
+                    log_msgs = await userbot.copy_media_group(Config.LOG_CHANNEL, chat_id, msg.id)
+                    if not log_msgs: return False
+                    
+                    if caption_above and custom_caption:
+                        await client.send_message(target_chat, custom_caption)
+                        custom_caption = ""
+
+                    # Fetch logged messages to build new media group with custom caption
+                    fetched_msgs = await client.get_messages(Config.LOG_CHANNEL, [m.id for m in log_msgs])
+                    
+                    media_list = []
+                    for i, l_msg in enumerate(fetched_msgs):
+                        cap = custom_caption if i == 0 else "" # Caption only on first item
+                        if l_msg.photo:
+                            media_list.append(InputMediaPhoto(media=l_msg.photo.file_id, caption=cap))
+                        elif l_msg.video:
+                            media_list.append(InputMediaVideo(media=l_msg.video.file_id, caption=cap))
+                        elif l_msg.document:
+                            media_list.append(InputMediaDocument(media=l_msg.document.file_id, caption=cap))
+                        elif l_msg.audio:
+                            media_list.append(InputMediaAudio(media=l_msg.audio.file_id, caption=cap))
+                    
+                    if media_list:
+                        await client.send_media_group(target_chat, media_list)
                     return True
+
+            except ChatForwardsRestricted:
+                # Fallback: Download & Upload
+                if msg.media_group_id:
+                    return False # Skip albums in fallback to save resources
+                file_path = await userbot.download_media(msg)
+                if msg.video:
+                    await client.send_video(target_chat, file_path, caption=custom_caption)
+                elif msg.photo:
+                    await client.send_photo(target_chat, file_path, caption=custom_caption)
+                elif msg.document:
+                    await client.send_document(target_chat, file_path, caption=custom_caption)
+                elif msg.audio:
+                    await client.send_audio(target_chat, file_path, caption=custom_caption)
+                if os.path.exists(file_path): os.remove(file_path)
+                return True
 
         except FloodWait as e:
             wait_time = e.value
-            print(f"FloodWait encountered! Waiting for {wait_time} seconds. Retry {attempt+1}/{max_retries}")
+            print(f"FloodWait: {wait_time}s. Retry {attempt+1}/{max_retries}")
             await asyncio.sleep(wait_time)
-            continue # RETRY SAME MESSAGE
-            
+            attempt += 1
+            continue # Retry the same message
         except (ChatForbidden, ChannelPrivate, ChannelInvalid):
-            # CHANNEL_INVALID handled explicitly here
             return False
-            
         except Exception as e:
-            print(f"Error in processing media: {e}")
+            print(f"Error processing {msg_id}: {e}")
             return False
-            
-    return False # Failed after max retries
+    return False
 
 # --- Commands ---
 @app.on_message(filters.command("start"))
 async def start(client, message):
     await add_user(message.from_user.id)
+    user = await get_user(message.from_user.id)
+    status = "Premium 👑" if user.get("premium") else f"Free (Limit: {Config.FREE_DAILY_LIMIT}/day)"
     text = f"👋 **HI {message.from_user.first_name}**\n\n"
-    text += "**I CAN SAVE PUBLIC RESTRICTED CHANNEL CONTENT**\n\n"
+    text += f"**Status:** {status}\n\n"
     text += "**Send link like:**\n`https://t.me/ChannelName/101-120`\n\n"
     text += "• **Max 5000 posts**"
     await message.reply(text)
@@ -150,11 +150,10 @@ async def start(client, message):
 async def premium(client, message):
     user = await get_user(message.from_user.id)
     if user and user.get("premium"):
-        expiry = user["premium_expiry"]
-        remaining = int((expiry - time.time()) / 86400)
+        remaining = int((user["premium_expiry"] - time.time()) / 86400)
         await message.reply(f"🚀 **Premium Active**\n⏳ **Remaining: {remaining} days**")
     else:
-        await message.reply("❌ **Aapke paas active premium nahi hai.**\nContact owner to buy.")
+        await message.reply(f"❌ **Free User**\nAapki daily limit {Config.FREE_DAILY_LIMIT} files ki hai.\nUnlimited access ke liye owner se premium lein.")
 
 @app.on_message(filters.command("stop"))
 async def stop(client, message):
@@ -170,9 +169,7 @@ async def set_chat(client, message):
     if len(message.command) < 2:
         return await message.reply("Usage: `/set_chat @username` ya `/set_chat -100123456`")
     target = message.command[1]
-    
     try:
-        # VALIDATION: Check if chat exists before saving
         chat_obj = await userbot.get_chat(target)
         await set_setting(message.from_user.id, "target_chat", chat_obj.id)
         await message.reply(f"✅ Target chat set to: **{chat_obj.title}** (`{chat_obj.id}`)")
@@ -237,14 +234,21 @@ async def remove_footer(client, message):
     await remove_setting(message.from_user.id, "footer")
     await message.reply("✅ Footer remove ho gaya.")
 
-@app.on_message(filters.command("reset_limit"))
+@app.on_message(filters.command("reset_limit") & filters.user(Config.OWNER_ID))
 async def reset_limit(client, message):
-    await message.reply("🔄 Daily limit reset ho gayi.")
+    if len(message.command) < 2:
+        return await message.reply("Usage: `/reset_limit user_id`")
+    try:
+        uid = int(message.command[1])
+        await users_col.update_one({"user_id": uid}, {"$set": {"daily_usage": 0}})
+        await message.reply(f"✅ User `{uid}` ki daily limit reset ho gayi.")
+    except Exception as e:
+        await message.reply(f"Error: {e}")
 
 @app.on_message(filters.command("add_premium") & filters.user(Config.OWNER_ID))
 async def add_premium(client, message):
     if Config.OWNER_ID == 0:
-        return await message.reply("❌ OWNER_ID set nahi hai environment variables mein.")
+        return await message.reply("❌ OWNER_ID set nahi hai.")
     try:
         args = message.text.split()
         if len(args) < 3:
@@ -260,29 +264,37 @@ async def add_premium(client, message):
 # --- Main Link Handler ---
 @app.on_message(filters.text & filters.private & filters.regex(r"https?://t\.me/"))
 async def link_handler(client, message):
-    if message.text.startswith("/"): 
-        return
-        
+    if message.text.startswith("/"): return
     user_id = int(message.from_user.id)
+    
+    # 1. Check Race Condition
+    if user_id in active_tasks and active_tasks[user_id] == "running":
+        return await message.reply("❌ **Aapka ek batch pehle se chal raha hai!**\nPehle use `/stop` karein.")
+
     link = message.text.strip()
     chat, start, end = parse_link(link)
-    
     if not chat:
-        return await message.reply("❌ Invalid link format. Please check the link and try again.")
+        return await message.reply("❌ Invalid link format.")
     
-    # VALIDATION: Check channel access before starting loop
+    total = end - start + 1
+    
+    # 2. Check Premium / Daily Limit
+    allowed, remaining = await check_and_update_limit(user_id, total)
+    if not allowed:
+        return await message.reply(f"⚠️ **Daily Limit Exceeded!**\nAapki aaj ki limit khatam ho gayi hai. (Remaining: {remaining} files)\nUnlimited ke liye `/premium` lein.")
+
+    # 3. Validate Channel Access
     status_msg = await message.reply("🔍 **Checking channel access...**")
     try:
         await userbot.get_chat(chat)
     except Exception as e:
-        return await status_msg.edit(f"❌ **Cannot access channel!** Make sure the link is correct and userbot can access it.\nError: `{e}`")
+        return await status_msg.edit(f"❌ **Cannot access channel!**\nError: `{e}`")
         
     target_chat = await get_setting(user_id, "target_chat") or user_id
     await status_msg.edit(f"⏳ **Processing:** `{chat}` from `{start}` to `{end}`\n\n*Use `/stop` to halt.*")
     
     active_tasks[user_id] = "running"
     count = 0
-    total = end - start + 1
 
     for msg_id in range(start, end + 1):
         if active_tasks.get(user_id) == "stopped":
@@ -300,19 +312,29 @@ async def link_handler(client, message):
     
     if user_id in active_tasks:
         del active_tasks[user_id]
-    await status_msg.edit(f"✅ **Done!** `{count}` files successfully saved to target chat.")
+        
+    # 4. Check if 0 files saved
+    if count == 0:
+        await status_msg.edit("❌ **Failed to save files.** Either they were deleted or access is restricted.")
+    else:
+        await status_msg.edit(f"✅ **Done!** `{count}` files successfully saved.")
 
 async def main():
-    if Config.LOG_CHANNEL == 0:
-        print("⚠️ WARNING: LOG_CHANNEL is not set! Files might fail to copy.")
-    if Config.OWNER_ID == 0:
-        print("⚠️ WARNING: OWNER_ID is not set! Premium commands will not work.")
+    if Config.LOG_CHANNEL == 0 or Config.OWNER_ID == 0:
+        print("⚠️ WARNING: LOG_CHANNEL or OWNER_ID is missing in .env")
         
     print("Starting Userbot...")
     await userbot.start()
     print("Starting Bot...")
     await app.start()
-    print("✅ Bot is running successfully! Do not close this window.")
+    
+    # Check if bot is in Log Channel
+    try:
+        await app.get_chat(Config.LOG_CHANNEL)
+    except Exception:
+        print("⚠️ CRITICAL WARNING: Bot is not an admin in LOG_CHANNEL! Files will fail.")
+        
+    print("✅ Bot is running successfully!")
     await asyncio.Event().wait()
 
 if __name__ == "__main__":
