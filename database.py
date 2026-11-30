@@ -8,10 +8,12 @@ users_col = db['users']
 settings_col = db['settings']
 
 async def add_user(user_id):
+    user_id = int(user_id)
     if not await users_col.find_one({"user_id": user_id}):
         await users_col.insert_one({"user_id": user_id, "premium": False, "premium_expiry": 0})
 
 async def get_user(user_id):
+    user_id = int(user_id)
     user = await users_col.find_one({"user_id": user_id})
     if user and user.get("premium"):
         if user["premium_expiry"] < int(time.time()):
@@ -20,15 +22,19 @@ async def get_user(user_id):
     return user
 
 async def set_premium(user_id, days):
+    user_id = int(user_id)
     expiry = int(time.time()) + (days * 86400)
     await users_col.update_one({"user_id": user_id}, {"$set": {"premium": True, "premium_expiry": expiry}}, upsert=True)
 
 async def get_setting(user_id, key):
+    user_id = int(user_id)
     doc = await settings_col.find_one({"user_id": user_id})
     return doc.get(key) if doc else None
 
 async def set_setting(user_id, key, value):
+    user_id = int(user_id)
     await settings_col.update_one({"user_id": user_id}, {"$set": {key: value}}, upsert=True)
 
 async def remove_setting(user_id, key):
+    user_id = int(user_id)
     await settings_col.update_one({"user_id": user_id}, {"$unset": {key: ""}})
