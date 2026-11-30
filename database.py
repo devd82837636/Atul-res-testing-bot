@@ -9,8 +9,15 @@ settings_col = db['settings']
 
 async def add_user(user_id):
     user_id = int(user_id)
-    if not await users_col.find_one({"user_id": user_id}):
-        await users_col.insert_one({"user_id": user_id, "premium": False, "premium_expiry": 0})
+    user = await users_col.find_one({"user_id": user_id})
+    if not user:
+        await users_col.insert_one({
+            "user_id": user_id, 
+            "premium": False, 
+            "premium_expiry": 0,
+            "daily_usage": 0,
+            "last_reset": int(time.time())
+        })
 
 async def get_user(user_id):
     user_id = int(user_id)
@@ -25,6 +32,27 @@ async def set_premium(user_id, days):
     user_id = int(user_id)
     expiry = int(time.time()) + (days * 86400)
     await users_col.update_one({"user_id": user_id}, {"$set": {"premium": True, "premium_expiry": expiry}}, upsert=True)
+
+async def check_and_update_limit(user_id, amount):
+    user_id = int(user_id)
+    user = await get_user(user_id)
+    if user.get("premium"):
+        return True, 0 # Unlimited
+        
+    current_time = int(time.time())
+    last_reset = user.get("last_reset", 0)
+    daily_usage = user.get("daily_usage", 0)
+    
+    # Reset limit after 24 hours
+    if current_time - last_reset > 86400:
+        daily_usage = 0
+        await users_col.update_one({"user_id": user_id}, {"$set": {"daily_usage": 0, "last_reset": current_time}})
+        
+    if daily_usage + amount > Config.FREE_DAILY_LIMIT:
+        return False, Config.FREE_DAILY_LIMIT - daily_usage
+        
+    await users_col.update_one({"user_id": user_id}, {"$inc": {"daily_usage": amount}})
+    return True, Config.FREE_DAILY_LIMIT - (daily_usage + amount)
 
 async def get_setting(user_id, key):
     user_id = int(user_id)
