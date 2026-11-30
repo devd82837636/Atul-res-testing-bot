@@ -60,7 +60,7 @@ async def process_media(client, message, chat_id, msg_id, target_chat):
             # Handle Albums
             media_group = await userbot.get_media_group(chat_id, msg_id)
             if media_group[0].id != msg.id:
-                return False # Skip duplicates in group
+                return False  # Skip duplicates in group
             
             # Copy to Log Channel (Cache)
             log_msgs = await userbot.copy_media_group(Config.LOG_CHANNEL, chat_id, msg.id)
@@ -77,7 +77,7 @@ async def process_media(client, message, chat_id, msg_id, target_chat):
             
             if caption_above and caption:
                 await client.send_message(target_chat, caption)
-                caption = "" # Empty caption if already sent above
+                caption = ""  # Empty caption if already sent above
                 
             await client.copy_message(
                 chat_id=target_chat,
@@ -120,7 +120,7 @@ async def premium(client, message):
 async def stop(client, message):
     user_id = message.from_user.id
     if user_id in active_tasks:
-        active_tasks[user_id] = True # Set stop flag
+        active_tasks[user_id] = True  # Set stop flag
         await message.reply("⏹️ **Stopping the process...**")
     else:
         await message.reply("❌ **Koi process nahi chal raha hai.**")
@@ -212,7 +212,9 @@ async def add_premium(client, message):
 # --- Main Link Handler ---
 @app.on_message(filters.text & filters.private & filters.regex(r"https?://t\.me/"))
 async def link_handler(client, message):
-    if message.text.startswith("/"): return
+    if message.text.startswith("/"): 
+        return
+        
     user_id = message.from_user.id
     link = message.text.strip()
     chat, start, end = parse_link(link)
